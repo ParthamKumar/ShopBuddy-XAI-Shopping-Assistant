@@ -39,9 +39,18 @@ from models.schemas import (
 from services.currency_service import get_exchange_rate
 from services.input_gate import evaluate_input_gate
 from graph.workflow import shopping_graph
+from agents.supervisor import supervisor_node
+from agents.scraper import scraper_node
+from agents.filter_agent import filter_node
+from agents.analyzer import analyzer_node
+from agents.reviewer import reviewer_node
+from agents.explainer import explainer_node
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+# In-memory store for active streaming sessions across human confirmation
+_session_states: dict[str, dict] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -207,41 +216,69 @@ async def query_endpoint(request: SearchRequest):
     approved = body.get("approved")
 
     if thread_id is not None and approved is not None:
-        # Resuming from a keyword-confirmation interrupt
+        # Resuming from keyword confirmation
         async def _resume_stream():
-            config = {"configurable": {"thread_id": thread_id}}
             try:
-                async for event in shopping_graph.astream_events(
-                    Command(resume={"approved": approved}),
-                    config=config,
-                    version="v2",
-                ):
-                    kind = event.get("event", "")
-                    if kind == "on_chain_end" and event.get("name") in (
-                        "scraper", "filter", "analyzer", "reviewer", "explainer"
-                    ):
-                        yield {
-                            "event": "step_complete",
-                            "data": json.dumps({
-                                "step": event["name"],
-                                "status": "done",
-                            }),
-                        }
+                if not approved:
+                    yield {
+                        "event": "complete",
+                        "data": json.dumps({
+                            "session_id": "",
+                            "ranked_products": [],
+                            "excluded_products": [],
+                            "errors": ["Search cancelled by user."],
+                        }),
+                    }
+                    return
 
-                # Use in-memory state — it has the correct filter decisions and
-                # excluded_products list.  The only data missing from the product
-                # dicts is review fields (stored separately in review_insights),
-                # so we merge those in before sending.
-                final = await shopping_graph.aget_state(config)
-                ranked = list(final.values.get("ranked_products", []))
-                excluded = list(final.values.get("excluded_products", []))
-                review_insights = final.values.get("review_insights", {})
-                rec_explanations = final.values.get("recommendation_explanations", {})
+                state = _session_states.get(thread_id) or _build_initial_state(query, display_currency, model)
+                
+                # 1. Scraper Node
+                sc_update = await scraper_node(state)
+                state = {**state, **sc_update}
+                yield {
+                    "event": "step_complete",
+                    "data": json.dumps({"step": "scraper", "status": "done"}),
+                }
 
-                # Merge review data + reasoning chains into each ranked product dict.
-                # - review_insights: stored separately by reviewer_node (not in product dicts)
-                # - rec_explanations: explainer modifies ranked in-place but doesn't return
-                #   ranked_products in its state update, so the checkpoint lacks reasoning_chain
+                # 2. Quality Filter Node
+                fl_update = await filter_node(state)
+                state = {**state, **fl_update}
+                yield {
+                    "event": "step_complete",
+                    "data": json.dumps({"step": "filter", "status": "done"}),
+                }
+
+                # 3. Value Ranker Analyzer Node
+                an_update = await analyzer_node(state)
+                state = {**state, **an_update}
+                yield {
+                    "event": "step_complete",
+                    "data": json.dumps({"step": "analyzer", "status": "done"}),
+                }
+
+                # 4. Review Analyst Node
+                rv_update = await reviewer_node(state)
+                state = {**state, **rv_update}
+                yield {
+                    "event": "step_complete",
+                    "data": json.dumps({"step": "reviewer", "status": "done"}),
+                }
+
+                # 5. Explainer Narrator Node
+                ex_update = await explainer_node(state)
+                state = {**state, **ex_update}
+                yield {
+                    "event": "step_complete",
+                    "data": json.dumps({"step": "explainer", "status": "done"}),
+                }
+
+                # Merge review data & reasoning chains into ranked products
+                ranked = list(state.get("ranked_products", []))
+                excluded = list(state.get("excluded_products", []))
+                review_insights = state.get("review_insights", {})
+                rec_explanations = state.get("recommendation_explanations", {})
+
                 for p in ranked:
                     pid = p.get("id", "")
                     if pid in review_insights:
@@ -256,19 +293,22 @@ async def query_endpoint(request: SearchRequest):
                         if card.get("cross_platform_note"):
                             p["cross_platform_note"] = card["cross_platform_note"]
 
+                _session_states[thread_id] = state
+
                 yield {
                     "event": "complete",
                     "data": json.dumps({
-                        "session_id": final.values.get("session_id", ""),
+                        "session_id": state.get("session_id", ""),
                         "ranked_products": ranked,
                         "excluded_products": excluded,
-                        "funnel_stats": final.values.get("funnel_stats", {}),
-                        "fetch_explanation": final.values.get("fetch_explanation", ""),
+                        "funnel_stats": state.get("funnel_stats", {}),
+                        "fetch_explanation": state.get("fetch_explanation", ""),
                         "recommendation_explanations": rec_explanations,
-                        "errors": final.values.get("errors", []),
+                        "errors": state.get("errors", []),
                     }),
                 }
             except Exception as exc:
+                logger.error("Resume pipeline error: %s", exc)
                 yield {"event": "error", "data": json.dumps({"error": str(exc)})}
 
         return EventSourceResponse(_resume_stream())
@@ -301,61 +341,40 @@ async def query_endpoint(request: SearchRequest):
             if demo_session:
                 logger.info("Demo hit for '%s' — loading from Supabase", query)
                 demo_result = await _load_demo_result(demo_session, db)
-                # Return as a single SSE event for consistency
                 async def _demo_stream():
                     yield {"event": "complete", "data": json.dumps(demo_result)}
                 return EventSourceResponse(_demo_stream())
     except Exception as exc:
         logger.warning("Demo lookup failed: %s — running live pipeline", exc)
 
-    # --- Run the full LangGraph pipeline ---
+    # --- Phase 1: Supervisor Analysis & Keyword Extraction ---
     thread_id = str(uuid4())
 
     async def _live_stream():
-        config = {"configurable": {"thread_id": thread_id}}
         initial_state = _build_initial_state(query, display_currency, model)
-
         try:
-            # Phase 1: run until the interrupt (keyword confirmation)
-            async for event in shopping_graph.astream_events(
-                initial_state, config=config, version="v2",
-            ):
-                kind = event.get("event", "")
-                if kind == "on_chain_end" and event.get("name") == "supervisor":
-                    yield {
-                        "event": "step_complete",
-                        "data": json.dumps({"step": "supervisor", "status": "done"}),
-                    }
+            sup_update = await supervisor_node(initial_state)
+            current_state = {**initial_state, **sup_update}
+            _session_states[thread_id] = current_state
 
-            # Check if graph is interrupted
-            graph_state = await shopping_graph.aget_state(config)
+            yield {
+                "event": "step_complete",
+                "data": json.dumps({"step": "supervisor", "status": "done"}),
+            }
 
-            if graph_state.next:
-                # Graph is paused at keyword_confirmation — send interrupt event
-                vals = graph_state.values
-                yield {
-                    "event": "interrupt",
-                    "data": json.dumps({
-                        "thread_id": thread_id,
-                        "search_terms": vals.get("search_terms", []),
-                        "budget_max": vals.get("budget_max"),
-                        "budget_currency": vals.get("budget_currency", display_currency),
-                        "message": "Confirm these search parameters to proceed.",
-                    }),
-                }
-            else:
-                # No interrupt — graph completed (shouldn't happen in normal flow)
-                yield {
-                    "event": "complete",
-                    "data": json.dumps({
-                        "session_id": graph_state.values.get("session_id", ""),
-                        "ranked_products": graph_state.values.get("ranked_products", []),
-                        "errors": graph_state.values.get("errors", []),
-                    }),
-                }
-
+            # Emit keyword confirmation interrupt event to frontend
+            yield {
+                "event": "interrupt",
+                "data": json.dumps({
+                    "thread_id": thread_id,
+                    "search_terms": current_state.get("search_terms", [query]),
+                    "budget_max": current_state.get("budget_max"),
+                    "budget_currency": current_state.get("budget_currency", display_currency),
+                    "message": "Confirm these search parameters to proceed.",
+                }),
+            }
         except Exception as exc:
-            logger.error("Pipeline error: %s", exc)
+            logger.error("Supervisor pipeline error: %s", exc)
             yield {"event": "error", "data": json.dumps({"error": str(exc)})}
 
     return EventSourceResponse(_live_stream())

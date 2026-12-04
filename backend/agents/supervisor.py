@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 # LLM instances — all three models available for testing
 # ---------------------------------------------------------------------------
 llm = ChatGoogleGenerativeAI(
-    model="gemini-3-flash-preview",
+    model="gemini-flash-latest",
     temperature=1.0,
     max_retries=2,
     google_api_key=settings.GOOGLE_API_KEY,
@@ -63,7 +63,7 @@ def _get_llm(model_name: str):
         return llm_llama70b
     if model_name == "llama-3.1-8b-instant":
         return llm_llama8b
-    return llm  # default: gemini-3-flash-preview
+    return llm  # default: gemini-flash-latest
 
 
 # ---------------------------------------------------------------------------

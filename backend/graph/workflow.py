@@ -34,32 +34,11 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Keyword confirmation node (uses interrupt for human-in-the-loop)
 # ---------------------------------------------------------------------------
-def keyword_confirmation_node(state: ShoppingState) -> dict | Command:
+def keyword_confirmation_node(state: ShoppingState) -> dict:
     """
-    Pauses the graph via interrupt() so the frontend can display the parsed
-    search terms and budget to the user for approval.
-
-    Resume with:  Command(resume={"approved": True})   → continue to scraper
-                  Command(resume={"approved": False})  → abort to END
+    Checkpoint node before scraping begins.
+    Graph execution pauses before scraper via interrupt_before=['scraper'].
     """
-    search_terms = state.get("search_terms", [])
-    budget_max = state.get("budget_max")
-    budget_currency = state.get("budget_currency", "PKR")
-
-    # This call suspends execution and sends data to the client
-    user_decision = interrupt({
-        "search_terms": search_terms,
-        "budget_max": budget_max,
-        "budget_currency": budget_currency,
-        "message": "Please confirm these search parameters before we begin scraping.",
-    })
-
-    # When the graph resumes, user_decision contains the client's response
-    approved = user_decision.get("approved", True) if isinstance(user_decision, dict) else True
-
-    if not approved:
-        return Command(goto=END)
-
     return {"current_step": "keywords_confirmed"}
 
 
@@ -108,4 +87,7 @@ def build_shopping_graph() -> StateGraph:
 # Compiled graph singleton (with in-memory checkpointer for conversation memory)
 # ---------------------------------------------------------------------------
 memory = MemorySaver()
-shopping_graph = build_shopping_graph().compile(checkpointer=memory)
+shopping_graph = build_shopping_graph().compile(
+    checkpointer=memory,
+    interrupt_before=["keyword_confirmation"],
+)

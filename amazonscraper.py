@@ -1263,8 +1263,10 @@ async def main():
     # Show sample products
     if results.products:
         print(f"\n\U0001f4e6 TOP {min(3, len(results.products))} PRODUCTS:\n")
+        divider = "\u2500" * 60
         for i, p in enumerate(results.products[:3], 1):
-            print(f"   {'\u2500' * 60}")
+            prime_icon = "\u2705" if p.is_prime else "\u274c"
+            print(f"   {divider}")
             print(f"   #{i}")
             print(f"   ASIN:              {p.asin}")
             print(f"   Name:              {p.name[:80]}{'...' if len(p.name) > 80 else ''}")
@@ -1274,7 +1276,7 @@ async def main():
             print(f"   Rating:            {p.rating} ({p.review_count} reviews)")
             print(f"   Brand:             {p.brand}")
             print(f"   Seller:            {p.seller_name}")
-            print(f"   Prime:             {'\u2705' if p.is_prime else '\u274c'}")
+            print(f"   Prime:             {prime_icon}")
             print(f"   URL:               {p.product_url}")
             print(f"\n   \U0001f4dd DESCRIPTION:")
             if p.description.short_description:

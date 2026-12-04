@@ -24,20 +24,15 @@ if DATABASE_URL.startswith("postgres://"):
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-# NOTE: If you are using Supabase's Transaction-mode pooler (port 6543),
-# uncomment the block below to disable asyncpg's prepared-statement cache,
-# which pgbouncer/Supavisor does not support in transaction mode.
-# Session-mode pooler (port 5432) works without this.
-#
-# from sqlalchemy.pool import NullPool
-# engine = create_async_engine(
-#     DATABASE_URL,
-#     echo=False,
-#     poolclass=NullPool,
-#     connect_args={"prepared_statement_cache_size": 0},
-# )
+from sqlalchemy.pool import NullPool
 
-engine = create_async_engine(DATABASE_URL, echo=False)
+# Configured with NullPool and prepared_statement_cache_size=0 for Supabase pooler compatibility
+engine = create_async_engine(
+    DATABASE_URL,
+    echo=False,
+    poolclass=NullPool,
+    connect_args={"prepared_statement_cache_size": 0},
+)
 
 async_session_maker = async_sessionmaker(
     engine,

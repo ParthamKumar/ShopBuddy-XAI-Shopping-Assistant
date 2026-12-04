@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 # LLM instances — all three models available for testing
 # ---------------------------------------------------------------------------
 llm = ChatGoogleGenerativeAI(
-    model="gemini-3-flash-preview",
+    model="gemini-flash-latest",
     temperature=1.0,
     max_retries=2,
     google_api_key=settings.GOOGLE_API_KEY,
